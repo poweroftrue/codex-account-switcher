@@ -98,7 +98,7 @@ cxa
 
 ## Session Sharing
 
-Share sessions, threads, and history between accounts while keeping authentication separate.
+Share sessions, threads, and history between accounts while keeping authentication separate. CXA keeps one physical `~/.codex` home so Codex can safely resume and fork every shared thread; account switches replace only credentials and optional per-account settings.
 
 ```bash
 cxa share enable   # Enable global sharing
@@ -106,15 +106,17 @@ cxa share status   # View current configuration
 cxa share disable  # Disable sharing
 ```
 
+CXA automatically migrates the external session symlinks created by versions 0.1.0 and 0.1.1 the next time sharing is enabled or an account is switched.
+
 ---
 
 ## Data Locations
 
 | Path                           | Purpose                           |
 | ------------------------------ | --------------------------------- |
-| `~/.codex`                     | Active Codex session              |
-| `~/codex-data/accounts/<name>` | Saved account data                |
-| `~/codex-data/shared/`         | Shared sessions and threads       |
+| `~/.codex`                     | Active shared sessions and state  |
+| `~/codex-data/accounts/<name>` | Account credentials and settings  |
+| `~/codex-data/shared/`         | Legacy 0.1.x migration source     |
 | `~/.codex-switch/state.json`   | Current/previous account tracking |
 
 ---
