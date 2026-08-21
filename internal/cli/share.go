@@ -28,7 +28,11 @@ var shareEnableCmd = &cobra.Command{
 		}
 
 		if manager.IsEnabled() {
+			if err := manager.MigrateLegacyLayout(); err != nil {
+				return err
+			}
 			fmt.Println(styles.RenderWarning(fmt.Sprintf("Sharing is already enabled (mode: %s)", manager.GetMode())))
+			fmt.Println(styles.MutedStyle.Render("Shared data is stored inside ~/.codex and is compatible with Codex forks."))
 			return nil
 		}
 
@@ -41,17 +45,12 @@ var shareEnableCmd = &cobra.Command{
 
 		// Interactive form
 		var includeSettings bool
-		var confirmMigrate bool
 
 		form := huh.NewForm(
 			huh.NewGroup(
 				huh.NewConfirm().
 					Title("Also share settings (config.toml, settings.json)?").
 					Value(&includeSettings),
-				huh.NewConfirm().
-					Title("Migrate existing sessions to shared location?").
-					Description("Recommended: keeps your current sessions accessible").
-					Value(&confirmMigrate),
 			),
 		)
 
@@ -67,7 +66,7 @@ var shareEnableCmd = &cobra.Command{
 		}
 
 		fmt.Println(styles.RenderSuccess("Session sharing enabled (global mode)"))
-		fmt.Println(styles.MutedStyle.Render("All accounts will now share sessions, threads, and history."))
+		fmt.Println(styles.MutedStyle.Render("Accounts now share one fork-compatible Codex home while authentication stays separate."))
 
 		return nil
 	},
@@ -129,7 +128,7 @@ var shareStatusCmd = &cobra.Command{
 			return err
 		}
 
-		mode, sharedDir, symlinks := manager.Status()
+		mode, sharedDir, items := manager.Status()
 
 		fmt.Println()
 		fmt.Println(styles.RenderTitle("Sharing Status"))
@@ -149,12 +148,12 @@ var shareStatusCmd = &cobra.Command{
 		}
 
 		fmt.Println()
-		fmt.Println("  Symlinks:")
-		for item, target := range symlinks {
+		fmt.Println("  Storage:")
+		for item, target := range items {
 			var status string
 			switch target {
 			case "(local)":
-				status = fmt.Sprintf("  %s %s %s", styles.Circle, item, styles.MutedStyle.Render(target))
+				status = fmt.Sprintf("  %s %s %s", styles.CheckMark, item, styles.MutedStyle.Render("(inside ~/.codex)"))
 			case "(missing)":
 				status = fmt.Sprintf("  %s %s %s", styles.CrossMark, item, styles.MutedStyle.Render(target))
 			default:

@@ -3,9 +3,12 @@ package sharing
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 
 	"github.com/delhombre/cxa/pkg/codex"
 )
@@ -91,216 +94,160 @@ func (m *Manager) IncludesSettings() bool {
 
 // Enable enables global sharing.
 func (m *Manager) Enable(includeSettings bool) error {
+	previous := *m.config
 	m.config.Mode = ModeGlobal
 	m.config.IncludeSettings = includeSettings
 
-	// Create shared directory
-	if err := os.MkdirAll(m.paths.SharedDir, 0755); err != nil {
-		return err
-	}
-
-	// Setup symlinks
-	if err := m.SetupSymlinks(); err != nil {
+	if err := m.MigrateLegacyLayout(); err != nil {
+		*m.config = previous
 		return err
 	}
 
 	return m.SaveConfig()
 }
 
-// Disable disables sharing and copies data locally.
+// Disable disables sharing after repairing any legacy external links.
 func (m *Manager) Disable() error {
-	// First, copy shared data back to local
-	if err := m.RemoveSymlinks(); err != nil {
+	if err := m.MigrateLegacyLayout(); err != nil {
 		return err
 	}
 
 	m.config.Mode = ModeDisabled
 	m.config.IncludeSettings = false
-
 	return m.SaveConfig()
 }
 
-// SetupSymlinks creates symlinks from ~/.codex to the shared location.
+// SetupSymlinks migrates links created by CXA 0.1.x. It remains for callers
+// compiled against the old API, but current sharing never creates symlinks.
 func (m *Manager) SetupSymlinks() error {
-	if !m.IsEnabled() {
-		return nil
+	return m.MigrateLegacyLayout()
+}
+
+// MigrateLegacyLayout moves data behind CXA 0.1.x symlinks back under
+// ~/.codex. Keeping the Codex home stable shares all thread state while
+// satisfying Codex's canonical rollout-path check.
+func (m *Manager) MigrateLegacyLayout() error {
+	items := append([]string{}, codex.ShareableItems...)
+	items = append(items, codex.OptionalShareableItems...)
+	moves := make([]legacyMove, 0, len(items))
+	for _, item := range items {
+		move, err := m.planLegacyMove(item)
+		if err != nil {
+			return fmt.Errorf("failed to migrate shared %s: %w", item, err)
+		}
+		if move != nil {
+			moves = append(moves, *move)
+		}
 	}
 
-	targetDir := m.getShareTarget("")
-	if targetDir == "" {
-		return nil
+	for i, move := range moves {
+		if err := executeLegacyMove(move); err != nil {
+			for rollbackIndex := i - 1; rollbackIndex >= 0; rollbackIndex-- {
+				if rollbackErr := rollbackLegacyMove(moves[rollbackIndex]); rollbackErr != nil {
+					return fmt.Errorf("failed to migrate shared %s: %w; rollback failed: %v", move.item, err, rollbackErr)
+				}
+			}
+			return fmt.Errorf("failed to migrate shared %s: %w", move.item, err)
+		}
+	}
+	return nil
+}
+
+type legacyMove struct {
+	item   string
+	src    string
+	link   string
+	target string
+}
+
+func (m *Manager) planLegacyMove(item string) (*legacyMove, error) {
+	src := filepath.Join(m.paths.Home, item)
+	info, err := os.Lstat(src)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return nil, nil
+	}
+	link, err := os.Readlink(src)
+	if err != nil {
+		return nil, err
 	}
 
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
+	target := link
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(src), target)
+	}
+	target = filepath.Clean(target)
+	if !m.isLegacyShareTarget(item, target) {
+		return nil, fmt.Errorf("refusing to move unmanaged symlink %s -> %s", src, link)
+	}
+	if _, err := os.Stat(target); err != nil {
+		return nil, fmt.Errorf("legacy target %s is unavailable: %w", target, err)
+	}
+	return &legacyMove{item: item, src: src, link: link, target: target}, nil
+}
+
+func executeLegacyMove(move legacyMove) error {
+	if err := os.Remove(move.src); err != nil {
 		return err
 	}
-
-	// Setup symlinks for shareable items
-	for _, item := range codex.ShareableItems {
-		if err := m.setupSymlink(item, targetDir); err != nil {
-			return fmt.Errorf("failed to setup symlink for %s: %w", item, err)
+	if err := os.Rename(move.target, move.src); err != nil {
+		_ = os.Symlink(move.link, move.src)
+		if errors.Is(err, syscall.EXDEV) {
+			return fmt.Errorf("legacy data is on another filesystem; close Codex and move %s to %s", move.target, move.src)
 		}
+		return err
 	}
-
-	// Optionally setup symlinks for settings
-	if m.config.IncludeSettings {
-		for _, item := range codex.OptionalShareableItems {
-			if err := m.setupSymlink(item, targetDir); err != nil {
-				return fmt.Errorf("failed to setup symlink for %s: %w", item, err)
-			}
-		}
-	}
-
 	return nil
 }
 
-func (m *Manager) setupSymlink(item, targetDir string) error {
-	src := filepath.Join(m.paths.Home, item)
-	dest := filepath.Join(targetDir, item)
-
-	// Check if already a symlink to the correct location
-	if link, err := os.Readlink(src); err == nil {
-		if link == dest {
-			return nil // Already correct
-		}
-		// Wrong symlink, remove it
-		os.Remove(src)
+func rollbackLegacyMove(move legacyMove) error {
+	if err := os.Rename(move.src, move.target); err != nil {
+		return err
 	}
-
-	// If source exists and is not a symlink, migrate it
-	if info, err := os.Lstat(src); err == nil && info.Mode()&os.ModeSymlink == 0 {
-		if _, err := os.Stat(dest); os.IsNotExist(err) {
-			// Migrate to shared location
-			if err := os.Rename(src, dest); err != nil {
-				return err
-			}
-		} else {
-			// Both exist, remove local copy
-			os.RemoveAll(src)
-		}
-	}
-
-	// Ensure target exists
-	if _, err := os.Stat(dest); os.IsNotExist(err) {
-		// Create empty target
-		if filepath.Ext(item) != "" {
-			// File
-			if err := os.WriteFile(dest, []byte{}, 0644); err != nil {
-				return err
-			}
-		} else {
-			// Directory
-			if err := os.MkdirAll(dest, 0755); err != nil {
-				return err
-			}
-		}
-	}
-
-	// Create symlink
-	return os.Symlink(dest, src)
+	return os.Symlink(move.link, move.src)
 }
 
-// RemoveSymlinks replaces symlinks with copies of the shared data.
+func (m *Manager) isLegacyShareTarget(item, target string) bool {
+	if target == filepath.Join(m.paths.SharedDir, item) {
+		return true
+	}
+	rel, err := filepath.Rel(m.paths.GroupsDir, target)
+	return err == nil && rel != "." && rel != ".." &&
+		!strings.HasPrefix(rel, ".."+string(filepath.Separator)) &&
+		filepath.Base(target) == item
+}
+
+// RemoveSymlinks keeps the old API behavior without disabling sharing.
 func (m *Manager) RemoveSymlinks() error {
-	allItems := append(codex.ShareableItems, codex.OptionalShareableItems...)
-
-	for _, item := range allItems {
-		src := filepath.Join(m.paths.Home, item)
-
-		// Check if it's a symlink
-		link, err := os.Readlink(src)
-		if err != nil {
-			continue // Not a symlink
-		}
-
-		// Remove the symlink
-		os.Remove(src)
-
-		// Copy the target data back
-		if _, err := os.Stat(link); err == nil {
-			if err := copyPath(link, src); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
-}
-
-func (m *Manager) getShareTarget(account string) string {
-	switch m.config.Mode {
-	case ModeGlobal:
-		return m.paths.SharedDir
-	case ModeGroup:
-		if group, ok := m.config.Groups[account]; ok {
-			return filepath.Join(m.paths.GroupsDir, group)
-		}
-		return ""
-	default:
-		return ""
-	}
+	return m.MigrateLegacyLayout()
 }
 
 // Status returns the current sharing status.
-func (m *Manager) Status() (mode Mode, sharedDir string, symlinks map[string]string) {
+func (m *Manager) Status() (mode Mode, sharedDir string, items map[string]string) {
 	mode = m.config.Mode
-	symlinks = make(map[string]string)
+	items = make(map[string]string)
 
-	if mode == ModeGlobal {
-		sharedDir = m.paths.SharedDir
+	if m.IsEnabled() {
+		sharedDir = m.paths.Home
 	}
 
-	allItems := append(codex.ShareableItems, codex.OptionalShareableItems...)
+	allItems := append([]string{}, codex.ShareableItems...)
+	allItems = append(allItems, codex.OptionalShareableItems...)
 	for _, item := range allItems {
 		src := filepath.Join(m.paths.Home, item)
 		if link, err := os.Readlink(src); err == nil {
-			symlinks[item] = link
+			items[item] = link
 		} else if _, err := os.Stat(src); err == nil {
-			symlinks[item] = "(local)"
+			items[item] = "(local)"
 		} else {
-			symlinks[item] = "(missing)"
+			items[item] = "(missing)"
 		}
 	}
 
-	return
-}
-
-// copyPath copies a file or directory.
-func copyPath(src, dst string) error {
-	info, err := os.Stat(src)
-	if err != nil {
-		return err
-	}
-
-	if info.IsDir() {
-		return copyDir(src, dst)
-	}
-	return copyFile(src, dst)
-}
-
-func copyDir(src, dst string) error {
-	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		relPath, _ := filepath.Rel(src, path)
-		dstPath := filepath.Join(dst, relPath)
-
-		if info.IsDir() {
-			return os.MkdirAll(dstPath, info.Mode())
-		}
-
-		return copyFile(path, dstPath)
-	})
-}
-
-func copyFile(src, dst string) error {
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-
-	info, _ := os.Stat(src)
-	return os.WriteFile(dst, data, info.Mode())
+	return mode, sharedDir, items
 }

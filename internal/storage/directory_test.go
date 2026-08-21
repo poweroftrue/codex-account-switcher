@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/delhombre/cxa/internal/sharing"
 	"github.com/delhombre/cxa/internal/storage"
 )
 
@@ -153,5 +154,144 @@ func TestDirectoryRepository_Delete(t *testing.T) {
 		if acc.Name == "to-delete" {
 			t.Error("account 'to-delete' should have been deleted")
 		}
+	}
+}
+
+func TestDirectoryRepository_SharingSwitchesOnlyAccountData(t *testing.T) {
+	tmpDir := t.TempDir()
+	homeDir := filepath.Join(tmpDir, ".codex")
+	if err := os.MkdirAll(filepath.Join(homeDir, "sessions"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", tmpDir)
+
+	repo := storage.NewDirectoryRepository()
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), "personal-auth")
+	writeTestFile(t, filepath.Join(homeDir, "config.toml"), "personal-config")
+	if _, err := repo.Save("personal"); err != nil {
+		t.Fatal(err)
+	}
+
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), "work-auth")
+	writeTestFile(t, filepath.Join(homeDir, "config.toml"), "work-config")
+	if _, err := repo.Save("work"); err != nil {
+		t.Fatal(err)
+	}
+
+	manager := sharing.NewManager()
+	if err := manager.Enable(false); err != nil {
+		t.Fatal(err)
+	}
+	rollout := filepath.Join(homeDir, "sessions", "rollout-shared.jsonl")
+	writeTestFile(t, rollout, "shared-history")
+	writeTestFile(t, filepath.Join(homeDir, "state_5.sqlite"), "shared-thread-index")
+	writeTestFile(t, filepath.Join(homeDir, "shared-only"), "must-survive")
+
+	if err := repo.Activate("personal"); err != nil {
+		t.Fatal(err)
+	}
+	assertTestFile(t, filepath.Join(homeDir, "auth.json"), "personal-auth")
+	assertTestFile(t, filepath.Join(homeDir, "config.toml"), "personal-config")
+	assertTestFile(t, rollout, "shared-history")
+	assertTestFile(t, filepath.Join(homeDir, "state_5.sqlite"), "shared-thread-index")
+	assertTestFile(t, filepath.Join(homeDir, "shared-only"), "must-survive")
+	if info, err := os.Lstat(filepath.Join(homeDir, "sessions")); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("sessions must remain physical: info=%v err=%v", info, err)
+	}
+}
+
+func TestDirectoryRepository_SharedSettingsRemainActive(t *testing.T) {
+	tmpDir := t.TempDir()
+	homeDir := filepath.Join(tmpDir, ".codex")
+	if err := os.MkdirAll(homeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", tmpDir)
+
+	repo := storage.NewDirectoryRepository()
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), "personal-auth")
+	writeTestFile(t, filepath.Join(homeDir, "config.toml"), "personal-config")
+	if _, err := repo.Save("personal"); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), "work-auth")
+	writeTestFile(t, filepath.Join(homeDir, "config.toml"), "shared-config")
+	if _, err := repo.Save("work"); err != nil {
+		t.Fatal(err)
+	}
+
+	manager := sharing.NewManager()
+	if err := manager.Enable(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Activate("personal"); err != nil {
+		t.Fatal(err)
+	}
+	assertTestFile(t, filepath.Join(homeDir, "auth.json"), "personal-auth")
+	assertTestFile(t, filepath.Join(homeDir, "config.toml"), "shared-config")
+}
+
+func TestDirectoryRepository_ActivateMigratesEnabledLegacyLayout(t *testing.T) {
+	tmpDir := t.TempDir()
+	homeDir := filepath.Join(tmpDir, ".codex")
+	sharedSessions := filepath.Join(tmpDir, "codex-data", "shared", "sessions")
+	if err := os.MkdirAll(homeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sharedSessions, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", tmpDir)
+
+	repo := storage.NewDirectoryRepository()
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), "personal-auth")
+	if _, err := repo.Save("personal"); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), "work-auth")
+	if _, err := repo.Save("work"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(homeDir, "sessions")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(sharedSessions, "rollout.jsonl"), "legacy-shared")
+	if err := os.Symlink(sharedSessions, filepath.Join(homeDir, "sessions")); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(tmpDir, ".codex-switch")
+	if err := os.MkdirAll(stateDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(stateDir, "sharing.json"), `{"mode":"global","include_settings":false}`)
+
+	if err := repo.Activate("personal"); err != nil {
+		t.Fatal(err)
+	}
+	assertTestFile(t, filepath.Join(homeDir, "sessions", "rollout.jsonl"), "legacy-shared")
+	assertTestFile(t, filepath.Join(homeDir, "auth.json"), "personal-auth")
+	if info, err := os.Lstat(filepath.Join(homeDir, "sessions")); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("legacy sessions link was not migrated: info=%v err=%v", info, err)
+	}
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertTestFile(t *testing.T, path, expected string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != expected {
+		t.Fatalf("%s: expected %q, got %q", path, expected, data)
 	}
 }
