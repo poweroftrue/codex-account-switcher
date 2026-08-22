@@ -1,6 +1,7 @@
 package storage_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -142,6 +143,9 @@ func TestDirectoryRepository_Delete(t *testing.T) {
 	if _, err := repo.Save("to-delete"); err != nil {
 		t.Fatalf("Save failed: %v", err)
 	}
+	if _, err := repo.Save("active"); err != nil {
+		t.Fatalf("Save active failed: %v", err)
+	}
 
 	// Delete account
 	if err := repo.Delete("to-delete"); err != nil {
@@ -166,13 +170,13 @@ func TestDirectoryRepository_SharingSwitchesOnlyAccountData(t *testing.T) {
 	t.Setenv("HOME", tmpDir)
 
 	repo := storage.NewDirectoryRepository()
-	writeTestFile(t, filepath.Join(homeDir, "auth.json"), "personal-auth")
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("personal-id", "personal-auth"))
 	writeTestFile(t, filepath.Join(homeDir, "config.toml"), "personal-config")
 	if _, err := repo.Save("personal"); err != nil {
 		t.Fatal(err)
 	}
 
-	writeTestFile(t, filepath.Join(homeDir, "auth.json"), "work-auth")
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("work-id", "work-auth"))
 	writeTestFile(t, filepath.Join(homeDir, "config.toml"), "work-config")
 	if _, err := repo.Save("work"); err != nil {
 		t.Fatal(err)
@@ -190,7 +194,7 @@ func TestDirectoryRepository_SharingSwitchesOnlyAccountData(t *testing.T) {
 	if err := repo.Activate("personal"); err != nil {
 		t.Fatal(err)
 	}
-	assertTestFile(t, filepath.Join(homeDir, "auth.json"), "personal-auth")
+	assertTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("personal-id", "personal-auth"))
 	assertTestFile(t, filepath.Join(homeDir, "config.toml"), "personal-config")
 	assertTestFile(t, rollout, "shared-history")
 	assertTestFile(t, filepath.Join(homeDir, "state_5.sqlite"), "shared-thread-index")
@@ -198,6 +202,109 @@ func TestDirectoryRepository_SharingSwitchesOnlyAccountData(t *testing.T) {
 	if info, err := os.Lstat(filepath.Join(homeDir, "sessions")); err != nil || info.Mode()&os.ModeSymlink != 0 {
 		t.Fatalf("sessions must remain physical: info=%v err=%v", info, err)
 	}
+	if info, err := os.Lstat(filepath.Join(homeDir, "auth.json")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("auth.json must select a live account slot: info=%v err=%v", info, err)
+	}
+}
+
+func TestDirectoryRepository_EnableAndDisableSharingPreserveCredentials(t *testing.T) {
+	tmpDir := t.TempDir()
+	homeDir := filepath.Join(tmpDir, ".codex")
+	t.Setenv("HOME", tmpDir)
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("personal-id", "personal-live"))
+	repo := storage.NewDirectoryRepository()
+	if _, err := repo.Save("personal"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.EnableSharing(true); err != nil {
+		t.Fatal(err)
+	}
+	active := filepath.Join(homeDir, "auth.json")
+	target := filepath.Join(tmpDir, "codex-data", "accounts", "personal", "auth.json")
+	if link, err := os.Readlink(active); err != nil || link != target {
+		t.Fatalf("active credential link=%q err=%v", link, err)
+	}
+	if err := repo.DisableSharing(); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(active); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("auth.json was not materialized: info=%v err=%v", info, err)
+	}
+	assertTestFile(t, active, testAuth("personal-id", "personal-live"))
+	assertTestFile(t, target, testAuth("personal-id", "personal-live"))
+}
+
+func TestDirectoryRepository_ActivateCurrentMigratesFreshCredentialOverStaleSlot(t *testing.T) {
+	tmpDir := t.TempDir()
+	homeDir := filepath.Join(tmpDir, ".codex")
+	t.Setenv("HOME", tmpDir)
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("personal-id", "fresh-login"))
+	writeTestFile(t, filepath.Join(tmpDir, "codex-data", "accounts", "personal", "auth.json"), testAuth("personal-id", "revoked-snapshot"))
+	writeTestFile(t, filepath.Join(tmpDir, "codex-data", "accounts", "personal", ".account.json"), "{\"name\":\"personal\"}")
+	writeTestFile(t, filepath.Join(tmpDir, ".codex-switch", "state.json"), "{\"current\":\"personal\",\"previous\":\"work\"}")
+	writeTestFile(t, filepath.Join(tmpDir, ".codex-switch", "sharing.json"), "{\"mode\":\"global\",\"include_settings\":true}")
+
+	repo := storage.NewDirectoryRepository()
+	if err := repo.Activate("personal"); err != nil {
+		t.Fatal(err)
+	}
+	active := filepath.Join(homeDir, "auth.json")
+	target := filepath.Join(tmpDir, "codex-data", "accounts", "personal", "auth.json")
+	if link, err := os.Readlink(active); err != nil || link != target {
+		t.Fatalf("active credential link=%q err=%v", link, err)
+	}
+	assertTestFile(t, target, testAuth("personal-id", "fresh-login"))
+}
+
+func TestDirectoryRepository_SaveCannotCloneLiveCredential(t *testing.T) {
+	tmpDir := t.TempDir()
+	homeDir := filepath.Join(tmpDir, ".codex")
+	t.Setenv("HOME", tmpDir)
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("personal-id", "personal"))
+	writeTestFile(t, filepath.Join(tmpDir, "codex-data", "accounts", "personal", "auth.json"), testAuth("personal-id", "personal-old"))
+	writeTestFile(t, filepath.Join(tmpDir, "codex-data", "accounts", "personal", ".account.json"), "{\"name\":\"personal\"}")
+	writeTestFile(t, filepath.Join(tmpDir, ".codex-switch", "state.json"), "{\"current\":\"personal\"}")
+	writeTestFile(t, filepath.Join(tmpDir, ".codex-switch", "sharing.json"), "{\"mode\":\"global\",\"include_settings\":true}")
+
+	repo := storage.NewDirectoryRepository()
+	if _, err := repo.Save("duplicate"); err == nil {
+		t.Fatal("expected live credential clone rejection")
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, "codex-data", "accounts", "duplicate", "auth.json")); !os.IsNotExist(err) {
+		t.Fatalf("duplicate credential slot was created: %v", err)
+	}
+}
+
+func TestDirectoryRepository_LoginAttemptSelectsNewAccount(t *testing.T) {
+	tmpDir := t.TempDir()
+	homeDir := filepath.Join(tmpDir, ".codex")
+	t.Setenv("HOME", tmpDir)
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("personal-id", "personal-live"))
+	writeTestFile(t, filepath.Join(tmpDir, "codex-data", "accounts", "personal", "auth.json"), testAuth("personal-id", "personal-old"))
+	writeTestFile(t, filepath.Join(tmpDir, "codex-data", "accounts", "personal", ".account.json"), "{\"name\":\"personal\"}")
+	writeTestFile(t, filepath.Join(tmpDir, ".codex-switch", "state.json"), "{\"current\":\"personal\"}")
+	writeTestFile(t, filepath.Join(tmpDir, ".codex-switch", "sharing.json"), "{\"mode\":\"global\",\"include_settings\":true}")
+
+	repo := storage.NewDirectoryRepository()
+	attempt, err := repo.BeginLogin("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(homeDir, "auth.json")); !os.IsNotExist(err) {
+		t.Fatalf("current credential was visible during login: %v", err)
+	}
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("work-id", "work-live"))
+	if _, err := attempt.Complete(); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := repo.Current(); err != nil || current != "work" {
+		t.Fatalf("current=%q err=%v", current, err)
+	}
+	work := filepath.Join(tmpDir, "codex-data", "accounts", "work", "auth.json")
+	if link, err := os.Readlink(filepath.Join(homeDir, "auth.json")); err != nil || link != work {
+		t.Fatalf("active credential link=%q err=%v", link, err)
+	}
+	assertTestFile(t, work, testAuth("work-id", "work-live"))
 }
 
 func TestDirectoryRepository_SharedSettingsRemainActive(t *testing.T) {
@@ -209,12 +316,12 @@ func TestDirectoryRepository_SharedSettingsRemainActive(t *testing.T) {
 	t.Setenv("HOME", tmpDir)
 
 	repo := storage.NewDirectoryRepository()
-	writeTestFile(t, filepath.Join(homeDir, "auth.json"), "personal-auth")
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("personal-id", "personal-auth"))
 	writeTestFile(t, filepath.Join(homeDir, "config.toml"), "personal-config")
 	if _, err := repo.Save("personal"); err != nil {
 		t.Fatal(err)
 	}
-	writeTestFile(t, filepath.Join(homeDir, "auth.json"), "work-auth")
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("work-id", "work-auth"))
 	writeTestFile(t, filepath.Join(homeDir, "config.toml"), "shared-config")
 	if _, err := repo.Save("work"); err != nil {
 		t.Fatal(err)
@@ -227,7 +334,7 @@ func TestDirectoryRepository_SharedSettingsRemainActive(t *testing.T) {
 	if err := repo.Activate("personal"); err != nil {
 		t.Fatal(err)
 	}
-	assertTestFile(t, filepath.Join(homeDir, "auth.json"), "personal-auth")
+	assertTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("personal-id", "personal-auth"))
 	assertTestFile(t, filepath.Join(homeDir, "config.toml"), "shared-config")
 }
 
@@ -244,11 +351,11 @@ func TestDirectoryRepository_ActivateMigratesEnabledLegacyLayout(t *testing.T) {
 	t.Setenv("HOME", tmpDir)
 
 	repo := storage.NewDirectoryRepository()
-	writeTestFile(t, filepath.Join(homeDir, "auth.json"), "personal-auth")
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("personal-id", "personal-auth"))
 	if _, err := repo.Save("personal"); err != nil {
 		t.Fatal(err)
 	}
-	writeTestFile(t, filepath.Join(homeDir, "auth.json"), "work-auth")
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("work-id", "work-auth"))
 	if _, err := repo.Save("work"); err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +376,7 @@ func TestDirectoryRepository_ActivateMigratesEnabledLegacyLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertTestFile(t, filepath.Join(homeDir, "sessions", "rollout.jsonl"), "legacy-shared")
-	assertTestFile(t, filepath.Join(homeDir, "auth.json"), "personal-auth")
+	assertTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("personal-id", "personal-auth"))
 	if info, err := os.Lstat(filepath.Join(homeDir, "sessions")); err != nil || info.Mode()&os.ModeSymlink != 0 {
 		t.Fatalf("legacy sessions link was not migrated: info=%v err=%v", info, err)
 	}
@@ -294,4 +401,8 @@ func assertTestFile(t *testing.T, path, expected string) {
 	if string(data) != expected {
 		t.Fatalf("%s: expected %q, got %q", path, expected, data)
 	}
+}
+
+func testAuth(accountID, refresh string) string {
+	return fmt.Sprintf("{\"auth_mode\":\"chatgpt\",\"tokens\":{\"account_id\":%q,\"id_token\":\"id\",\"access_token\":\"access\",\"refresh_token\":%q}}", accountID, refresh)
 }

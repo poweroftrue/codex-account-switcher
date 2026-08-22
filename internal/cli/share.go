@@ -28,7 +28,7 @@ var shareEnableCmd = &cobra.Command{
 		}
 
 		if manager.IsEnabled() {
-			if err := manager.MigrateLegacyLayout(); err != nil {
+			if err := repo.EnableSharing(manager.IncludesSettings()); err != nil {
 				return err
 			}
 			fmt.Println(styles.RenderWarning(fmt.Sprintf("Sharing is already enabled (mode: %s)", manager.GetMode())))
@@ -60,7 +60,7 @@ var shareEnableCmd = &cobra.Command{
 
 		fmt.Printf("%s Enabling session sharing...\n", styles.Caret)
 
-		if err := manager.Enable(includeSettings); err != nil {
+		if err := repo.EnableSharing(includeSettings); err != nil {
 			fmt.Println(styles.RenderError(err.Error()))
 			return err
 		}
@@ -107,7 +107,7 @@ var shareDisableCmd = &cobra.Command{
 			return nil
 		}
 
-		if err := manager.Disable(); err != nil {
+		if err := repo.DisableSharing(); err != nil {
 			fmt.Println(styles.RenderError(err.Error()))
 			return err
 		}
@@ -145,6 +145,11 @@ var shareStatusCmd = &cobra.Command{
 
 		if sharedDir != "" {
 			fmt.Printf("  Location: %s\n", styles.MutedStyle.Render(sharedDir))
+		}
+		if manager.IsEnabled() {
+			if name, err := repo.ActiveCredentialAccount(); err == nil {
+				fmt.Printf("  Credentials: %s\n", styles.MutedStyle.Render(name+" (live)"))
+			}
 		}
 
 		fmt.Println()

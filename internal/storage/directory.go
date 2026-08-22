@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/delhombre/cxa/internal/account"
+	"github.com/delhombre/cxa/internal/credentials"
 	"github.com/delhombre/cxa/internal/sharing"
 	"github.com/delhombre/cxa/pkg/codex"
 )
@@ -55,6 +56,9 @@ func (r *DirectoryRepository) List() ([]*account.Account, error) {
 
 // Get retrieves an account by name.
 func (r *DirectoryRepository) Get(name string) (*account.Account, error) {
+	if err := codex.ValidateAccountName(name); err != nil {
+		return nil, err
+	}
 	accountPath := r.paths.AccountPath(name)
 	metaPath := filepath.Join(accountPath, ".account.json")
 
@@ -84,6 +88,9 @@ func (r *DirectoryRepository) Get(name string) (*account.Account, error) {
 // Save stores the active account. With sharing enabled it saves only account
 // credentials and optional per-account settings, leaving the Codex home intact.
 func (r *DirectoryRepository) Save(name string) (*account.Account, error) {
+	if err := codex.ValidateAccountName(name); err != nil {
+		return nil, err
+	}
 	if !r.paths.CodexExists() {
 		return nil, errors.New("~/.codex not found - please login first with 'codex login'")
 	}
@@ -99,12 +106,25 @@ func (r *DirectoryRepository) Save(name string) (*account.Account, error) {
 		return nil, err
 	}
 
-	var acc *account.Account
 	if manager.IsEnabled() {
-		acc, err = r.saveSharedAccount(name, manager)
-	} else {
-		acc, err = r.saveFullAccount(name)
+		current, _ := r.Current()
+		if current != "" && current != name {
+			return nil, fmt.Errorf("cannot duplicate live credentials from %q to %q; use cxa login %s", current, name, name)
+		}
+		if err := credentials.NewManager().EnsureLive(name); err != nil {
+			return nil, err
+		}
+		acc, err := r.saveSharedAccountData(name, manager)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.saveState(name); err != nil {
+			return nil, err
+		}
+		return acc, nil
 	}
+
+	acc, err := r.saveFullAccount(name)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +145,7 @@ func (r *DirectoryRepository) saveFullAccount(name string) (*account.Account, er
 	return r.writeAccountMetadata(name)
 }
 
-func (r *DirectoryRepository) saveSharedAccount(name string, manager *sharing.Manager) (*account.Account, error) {
+func (r *DirectoryRepository) saveSharedAccountData(name string, manager *sharing.Manager) (*account.Account, error) {
 	accountPath := r.paths.AccountPath(name)
 	if err := os.MkdirAll(accountPath, 0755); err != nil {
 		return nil, err
@@ -135,9 +155,6 @@ func (r *DirectoryRepository) saveSharedAccount(name string, manager *sharing.Ma
 		src := filepath.Join(r.paths.Home, item)
 		dst := filepath.Join(accountPath, item)
 		if _, err := os.Stat(src); err != nil {
-			if item == "auth.json" {
-				return nil, errors.New("~/.codex/auth.json not found - please login first with 'codex login'")
-			}
 			if os.IsNotExist(err) {
 				if err := os.RemoveAll(dst); err != nil {
 					return nil, err
@@ -172,6 +189,12 @@ func (r *DirectoryRepository) writeAccountMetadata(name string) (*account.Accoun
 
 // Delete removes an account.
 func (r *DirectoryRepository) Delete(name string) error {
+	if err := codex.ValidateAccountName(name); err != nil {
+		return err
+	}
+	if current, _ := r.Current(); current == name {
+		return fmt.Errorf("cannot delete active account %q", name)
+	}
 	accountPath := r.paths.AccountPath(name)
 	if _, err := os.Stat(accountPath); os.IsNotExist(err) {
 		return fmt.Errorf("account '%s' not found", name)
@@ -181,6 +204,9 @@ func (r *DirectoryRepository) Delete(name string) error {
 
 // Activate switches to the given account.
 func (r *DirectoryRepository) Activate(name string) error {
+	if err := codex.ValidateAccountName(name); err != nil {
+		return err
+	}
 	accountPath := r.paths.AccountPath(name)
 	if _, err := os.Stat(accountPath); os.IsNotExist(err) {
 		return fmt.Errorf("account '%s' not found", name)
@@ -196,15 +222,30 @@ func (r *DirectoryRepository) Activate(name string) error {
 
 	current, _ := r.Current()
 	if manager.IsEnabled() {
-		if current != "" && current != name && r.paths.CodexExists() {
-			if _, err := r.saveSharedAccount(current, manager); err != nil {
-				return fmt.Errorf("failed to save current account: %w", err)
+		credentialManager := credentials.NewManager()
+		if current == "" {
+			return errors.New("no active account is tracked; save the current account first")
+		}
+		if err := credentialManager.EnsureLive(current); err != nil {
+			return fmt.Errorf("failed to preserve current credentials: %w", err)
+		}
+		if current != name {
+			if _, err := r.saveSharedAccountData(current, manager); err != nil {
+				return fmt.Errorf("failed to save current account data: %w", err)
 			}
 		}
-		if err := r.activateSharedAccount(accountPath, manager); err != nil {
+		if err := credentialManager.Switch(name); err != nil {
 			return err
 		}
-		return r.saveState(name)
+		if err := r.activateSharedAccountData(accountPath, manager); err != nil {
+			_ = credentialManager.Switch(current)
+			return err
+		}
+		if err := r.saveState(name); err != nil {
+			_ = credentialManager.Switch(current)
+			return err
+		}
+		return nil
 	}
 
 	if err := r.materializeLegacyAccountLinks(accountPath); err != nil {
@@ -224,17 +265,11 @@ func (r *DirectoryRepository) Activate(name string) error {
 	return r.saveState(name)
 }
 
-func (r *DirectoryRepository) activateSharedAccount(accountPath string, manager *sharing.Manager) error {
-	if _, err := os.Stat(filepath.Join(accountPath, "auth.json")); err != nil {
-		return fmt.Errorf("saved account has no auth.json: %w", err)
-	}
+func (r *DirectoryRepository) activateSharedAccountData(accountPath string, manager *sharing.Manager) error {
 	for _, item := range sharedAccountItems(manager) {
 		src := filepath.Join(accountPath, item)
 		dst := filepath.Join(r.paths.Home, item)
 		if _, err := os.Stat(src); err != nil {
-			if item == "auth.json" {
-				return fmt.Errorf("saved account has no auth.json: %w", err)
-			}
 			if os.IsNotExist(err) {
 				if err := os.RemoveAll(dst); err != nil {
 					return err
@@ -292,11 +327,110 @@ func loadSharingManager() (*sharing.Manager, error) {
 	return manager, nil
 }
 
+// EnableSharing keeps one physical Codex home and converts the active
+// credential into a live per-account slot.
+func (r *DirectoryRepository) EnableSharing(includeSettings bool) error {
+	manager := sharing.NewManager()
+	if err := manager.LoadConfig(); err != nil {
+		return err
+	}
+	if !manager.IsEnabled() {
+		if err := manager.Enable(includeSettings); err != nil {
+			return err
+		}
+	} else if err := manager.MigrateLegacyLayout(); err != nil {
+		return err
+	}
+	current, _ := r.Current()
+	if current == "" {
+		return errors.New("no active account is tracked; save the current account first")
+	}
+	return credentials.NewManager().EnsureLive(current)
+}
+
+// DisableSharing materializes auth.json before returning to full-home copies.
+func (r *DirectoryRepository) DisableSharing() error {
+	if err := credentials.NewManager().Materialize(); err != nil {
+		return err
+	}
+	manager := sharing.NewManager()
+	if err := manager.LoadConfig(); err != nil {
+		return err
+	}
+	return manager.Disable()
+}
+
+// LoginAttempt represents a safe `codex login` with the previous account
+// detached from auth.json so Codex cannot revoke its refresh token.
+type LoginAttempt struct {
+	repo     *DirectoryRepository
+	name     string
+	previous string
+	manager  *sharing.Manager
+	auth     *credentials.LoginAttempt
+}
+
+// BeginLogin detaches the selected credential without revoking it.
+func (r *DirectoryRepository) BeginLogin(name string) (*LoginAttempt, error) {
+	if err := codex.ValidateAccountName(name); err != nil {
+		return nil, err
+	}
+	manager, err := loadSharingManager()
+	if err != nil {
+		return nil, err
+	}
+	if !manager.IsEnabled() {
+		return nil, errors.New("cxa login requires session sharing; run cxa share enable first")
+	}
+	current, _ := r.Current()
+	authAttempt, err := credentials.NewManager().BeginLogin(current)
+	if err != nil {
+		return nil, err
+	}
+	return &LoginAttempt{repo: r, name: name, previous: current, manager: manager, auth: authAttempt}, nil
+}
+
+// Complete adopts credentials written by Codex and selects the account.
+func (a *LoginAttempt) Complete() (*account.Account, error) {
+	if err := a.auth.Complete(a.name); err != nil {
+		return nil, err
+	}
+	acc, err := a.repo.saveSharedAccountData(a.name, a.manager)
+	if err != nil {
+		if a.previous != "" {
+			_ = credentials.NewManager().Switch(a.previous)
+		}
+		return nil, err
+	}
+	if err := a.repo.saveState(a.name); err != nil {
+		if a.previous != "" {
+			_ = credentials.NewManager().Switch(a.previous)
+		}
+		return nil, err
+	}
+	return acc, nil
+}
+
+// Abort restores the prior account after a failed or cancelled login.
+func (a *LoginAttempt) Abort() (string, error) {
+	return a.auth.Abort()
+}
+
+// ActiveCredentialAccount reports the account selected by auth.json.
+func (r *DirectoryRepository) ActiveCredentialAccount() (string, error) {
+	return credentials.NewManager().ActiveAccount()
+}
+
 // Current returns the currently active account name.
 func (r *DirectoryRepository) Current() (string, error) {
 	state, err := r.loadState()
 	if err != nil {
 		return "", nil
+	}
+	if state.Current != "" {
+		if err := codex.ValidateAccountName(state.Current); err != nil {
+			return "", err
+		}
 	}
 	return state.Current, nil
 }

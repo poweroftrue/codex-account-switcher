@@ -2,8 +2,10 @@
 package codex
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Paths contains all relevant Codex paths.
@@ -25,7 +27,6 @@ var ShareableItems = []string{
 
 // AccountSpecificItems are items that remain per-account.
 var AccountSpecificItems = []string{
-	"auth.json",
 	"license.secret",
 }
 
@@ -57,6 +58,21 @@ func (p *Paths) AccountPath(name string) string {
 	return filepath.Join(p.AccountsDir(), name)
 }
 
+// AccountAuthFile returns the live credential file for an account.
+func (p *Paths) AccountAuthFile(name string) string {
+	return filepath.Join(p.AccountPath(name), "auth.json")
+}
+
+// AuthFile returns the credential selected by new Codex processes.
+func (p *Paths) AuthFile() string {
+	return filepath.Join(p.Home, "auth.json")
+}
+
+// LoginAuthLinkFile holds the selected credential link while cxa login runs.
+func (p *Paths) LoginAuthLinkFile() string {
+	return filepath.Join(p.StateDir, "auth.json.login-link")
+}
+
 // StateFile returns the path to the state file.
 func (p *Paths) StateFile() string {
 	return filepath.Join(p.StateDir, "state.json")
@@ -86,4 +102,12 @@ func (p *Paths) EnsureDirs() error {
 func (p *Paths) CodexExists() bool {
 	_, err := os.Stat(p.Home)
 	return err == nil
+}
+
+// ValidateAccountName prevents account names from escaping the account store.
+func ValidateAccountName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\\`) {
+		return fmt.Errorf("invalid account name %q", name)
+	}
+	return nil
 }
