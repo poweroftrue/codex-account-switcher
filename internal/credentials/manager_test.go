@@ -140,7 +140,7 @@ func TestEnsureLiveRejectsWrongCurrentIdentity(t *testing.T) {
 	assertAuth(t, personal, "personal-id", "personal")
 }
 
-func TestLoginDetachesWithoutRevokingAndAdoptsNewAccount(t *testing.T) {
+func TestLoginIsolatesCredentialsAndAdoptsNewAccount(t *testing.T) {
 	home := setupHome(t)
 	active := filepath.Join(home, ".codex", "auth.json")
 	personal := filepath.Join(home, "codex-data", "accounts", "personal", "auth.json")
@@ -156,12 +156,13 @@ func TestLoginDetachesWithoutRevokingAndAdoptsNewAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(active); !os.IsNotExist(err) {
-		t.Fatalf("auth.json must be absent during codex login, got %v", err)
+	assertLink(t, active, personal)
+	if _, err := os.Lstat(filepath.Join(attempt.Home, "auth.json")); !os.IsNotExist(err) {
+		t.Fatalf("isolated login must not inherit a credential, got %v", err)
 	}
 	assertAuth(t, personal, "personal-id", "personal-live")
 
-	writeAuth(t, active, "work-id", "work-new")
+	writeAuth(t, filepath.Join(attempt.Home, "auth.json"), "work-id", "work-new")
 	if err := attempt.Complete("work"); err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +171,7 @@ func TestLoginDetachesWithoutRevokingAndAdoptsNewAccount(t *testing.T) {
 	assertAuth(t, work, "work-id", "work-new")
 }
 
-func TestFailedLoginRestoresPreviousAccount(t *testing.T) {
+func TestFailedLoginPreservesSelectedAccount(t *testing.T) {
 	home := setupHome(t)
 	active := filepath.Join(home, ".codex", "auth.json")
 	personal := filepath.Join(home, "codex-data", "accounts", "personal", "auth.json")
@@ -184,7 +185,7 @@ func TestFailedLoginRestoresPreviousAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeAuth(t, active, "partial-id", "partial")
+	writeAuth(t, filepath.Join(attempt.Home, "auth.json"), "partial-id", "partial")
 	recovery, err := attempt.Abort()
 	if err != nil {
 		t.Fatal(err)
@@ -196,7 +197,7 @@ func TestFailedLoginRestoresPreviousAccount(t *testing.T) {
 	assertAuth(t, recovery, "partial-id", "partial")
 }
 
-func TestInterruptedLoginLinkIsRecovered(t *testing.T) {
+func TestInterruptedLegacyLoginLinkIsRecovered(t *testing.T) {
 	home := setupHome(t)
 	active := filepath.Join(home, ".codex", "auth.json")
 	personal := filepath.Join(home, "codex-data", "accounts", "personal", "auth.json")
@@ -206,7 +207,7 @@ func TestInterruptedLoginLinkIsRecovered(t *testing.T) {
 	if err := manager.EnsureLive("personal"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.BeginLogin("personal"); err != nil {
+	if err := os.Rename(active, filepath.Join(home, ".codex-switch", "auth.json.login-link")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(active); !os.IsNotExist(err) {
@@ -234,7 +235,7 @@ func TestLoginRejectsDuplicateAccountAndCanRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeAuth(t, active, "personal-id", "duplicate")
+	writeAuth(t, filepath.Join(attempt.Home, "auth.json"), "personal-id", "duplicate")
 	if err := attempt.Complete("duplicate"); err == nil {
 		t.Fatal("expected duplicate account rejection")
 	}

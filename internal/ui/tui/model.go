@@ -2,7 +2,10 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -10,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/delhombre/cxa/internal/account"
+	"github.com/delhombre/cxa/internal/credentials"
 	"github.com/delhombre/cxa/internal/ui/styles"
 )
 
@@ -52,7 +56,22 @@ type Model struct {
 	current  string
 	quitting bool
 	message  string
-	err      error
+	busy     bool
+}
+
+type accountActionMsg struct {
+	name string
+	err  error
+}
+
+func loginAccountCmd(name string) tea.Cmd {
+	executable, err := os.Executable()
+	if err != nil {
+		return func() tea.Msg { return accountActionMsg{name: name, err: err} }
+	}
+	return tea.ExecProcess(exec.Command(executable, "login", name), func(err error) tea.Msg {
+		return accountActionMsg{name: name, err: err}
+	})
 }
 
 // NewModel creates a new TUI model
@@ -110,20 +129,39 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 
 		case key.Matches(msg, key.NewBinding(key.WithKeys("enter"))):
+			if m.busy {
+				return m, nil
+			}
 			if item, ok := m.list.SelectedItem().(accountItem); ok {
-				if item.account.Name != m.current {
-					if err := m.repo.Activate(item.account.Name); err != nil {
-						m.err = err
-						m.message = styles.RenderError(err.Error())
-					} else {
-						m.current = item.account.Name
-						m.message = styles.RenderSuccess(fmt.Sprintf("Switched to %s", item.account.Name))
-						// Refresh list
-						m.refreshList()
-					}
+				name := item.account.Name
+				m.busy = true
+				m.message = styles.MutedStyle.Render(fmt.Sprintf("Checking credentials for %s...", name))
+				return m, func() tea.Msg {
+					return accountActionMsg{name: name, err: m.repo.Activate(name)}
 				}
 			}
+		case key.Matches(msg, key.NewBinding(key.WithKeys("l"))) && m.list.FilterState() != list.Filtering:
+			if item, ok := m.list.SelectedItem().(accountItem); ok && !m.busy {
+				m.busy = true
+				return m, loginAccountCmd(item.account.Name)
+			}
 		}
+	case accountActionMsg:
+		m.busy = false
+		if msg.err != nil {
+			var loginRequired *credentials.LoginRequiredError
+			if errors.As(msg.err, &loginRequired) {
+				m.busy = true
+				m.message = styles.RenderWarning(msg.err.Error())
+				return m, loginAccountCmd(msg.name)
+			}
+			m.message = styles.RenderError(msg.err.Error())
+			return m, nil
+		}
+		m.current = msg.name
+		m.message = styles.RenderSuccess(fmt.Sprintf("Switched to %s. Start a new Codex process.", msg.name))
+		m.refreshList()
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.list.SetWidth(msg.Width)
 		h := msg.Height - 4
@@ -169,7 +207,7 @@ func (m Model) View() string {
 
 	// Help
 	b.WriteString("\n\n")
-	b.WriteString(styles.MutedStyle.Render("  enter: switch  •  /: filter  •  q: quit"))
+	b.WriteString(styles.MutedStyle.Render("  enter: check/switch  |  l: sign in  |  /: filter  |  q: quit"))
 
 	return b.String()
 }

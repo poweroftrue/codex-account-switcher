@@ -1,6 +1,7 @@
 package storage_test
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -83,6 +84,7 @@ func TestDirectoryRepository_Activate(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(homeDir, "marker.txt"), []byte("account1"), 0644); err != nil {
 		t.Fatalf("failed to write marker: %v", err)
 	}
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("account1-id", "account1-live"))
 
 	os.Setenv("HOME", tmpDir)
 	defer os.Unsetenv("HOME")
@@ -98,6 +100,7 @@ func TestDirectoryRepository_Activate(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(homeDir, "marker.txt"), []byte("account2"), 0644); err != nil {
 		t.Fatalf("failed to update marker: %v", err)
 	}
+	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("account2-id", "account2-live"))
 	if _, err := repo.Save("account2"); err != nil {
 		t.Fatalf("Save account2 failed: %v", err)
 	}
@@ -290,10 +293,8 @@ func TestDirectoryRepository_LoginAttemptSelectsNewAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(filepath.Join(homeDir, "auth.json")); !os.IsNotExist(err) {
-		t.Fatalf("current credential was visible during login: %v", err)
-	}
-	writeTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("work-id", "work-live"))
+	assertTestFile(t, filepath.Join(homeDir, "auth.json"), testAuth("personal-id", "personal-live"))
+	writeTestFile(t, filepath.Join(attempt.CodexHome(), "auth.json"), testAuth("work-id", "work-live"))
 	if _, err := attempt.Complete(); err != nil {
 		t.Fatal(err)
 	}
@@ -404,5 +405,7 @@ func assertTestFile(t *testing.T, path, expected string) {
 }
 
 func testAuth(accountID, refresh string) string {
-	return fmt.Sprintf("{\"auth_mode\":\"chatgpt\",\"tokens\":{\"account_id\":%q,\"id_token\":\"id\",\"access_token\":\"access\",\"refresh_token\":%q}}", accountID, refresh)
+	claims := fmt.Sprintf(`{"exp":4102444800,"sub":%q,"https://api.openai.com/auth":{"chatgpt_account_id":%q}}`, accountID, accountID)
+	access := "e30." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".signature"
+	return fmt.Sprintf("{\"auth_mode\":\"chatgpt\",\"tokens\":{\"account_id\":%q,\"id_token\":\"id\",\"access_token\":%q,\"refresh_token\":%q}}", accountID, access, refresh)
 }

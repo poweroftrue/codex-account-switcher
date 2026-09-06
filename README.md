@@ -57,6 +57,9 @@ cxa login work
 cxa switch work
 cxa switch personal
 
+# Exercise renewal even while the access token is still valid
+cxa refresh work
+
 # Or use the interactive TUI
 cxa
 ```
@@ -72,6 +75,7 @@ cxa
 | `cxa switch <name>` | Switch to an account            |
 | `cxa save <name>`   | Save current session as account |
 | `cxa login <name>`  | Safely sign in to another account |
+| `cxa refresh [name]` | Force renewal without switching accounts |
 | `cxa current`       | Show active account             |
 | `cxa share enable`  | Enable session sharing          |
 | `cxa share status`  | Show sharing configuration      |
@@ -95,7 +99,8 @@ cxa
 │  ○ work                                  │
 │  ○ client-project                        │
 ├──────────────────────────────────────────┤
-│  enter: switch  •  /: filter  •  q: quit │
+│  enter: check/switch  |  l: sign in        │
+│  /: filter           |  q: quit           │
 ╰──────────────────────────────────────────╯
 ```
 
@@ -113,7 +118,13 @@ cxa share disable  # Disable sharing
 
 CXA automatically migrates the external session symlinks created by versions 0.1.0 and 0.1.1 the next time sharing is enabled or an account is switched.
 
-Use `cxa login <name>` instead of `codex login` when adding or reauthenticating an account. CXA detaches the current credential before launching Codex, preventing Codex from revoking the saved account. Start a new Codex process after switching because already-running processes keep their cached account.
+Use `cxa login <name>` instead of `codex login` when adding or reauthenticating an account. CXA runs browser login in an empty private `CODEX_HOME`; the selected account stays available throughout the login. It validates the saved account's workspace and user identity before adopting new credentials. Cancelling login does not undo an account switch made while the browser was open.
+
+CXA renews ChatGPT access tokens that expire within one minute before switching accounts. Concurrent CXA renewals are serialized, rotated credentials are saved atomically, and unrelated credential fields are preserved. A failed renewal leaves the selected account unchanged. Invalidated, reused, expired, or revoked refresh tokens require a new sign-in, not repeated refresh attempts: the TUI and interactive `cxa switch` open the isolated login flow; noninteractive commands return an error.
+
+`cxa refresh [name]` forces a real refresh-token grant, including when the access token is still valid. Omitting the name checks the selected account. This does not switch accounts or create a Codex conversation. In the TUI, Enter also rechecks the current account; `l` signs in to the highlighted account.
+
+Start a new Codex process after switching because already-running processes keep their cached account. CXA cannot prevent another application from revoking credentials or make a server-revoked refresh token valid. Do not restore old credential backups after rotation.
 
 ---
 

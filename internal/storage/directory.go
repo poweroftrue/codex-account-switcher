@@ -2,6 +2,7 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -91,6 +92,11 @@ func (r *DirectoryRepository) Save(name string) (*account.Account, error) {
 	if err := codex.ValidateAccountName(name); err != nil {
 		return nil, err
 	}
+	unlock, err := r.lockOperation(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if !r.paths.CodexExists() {
 		return nil, errors.New("~/.codex not found - please login first with 'codex login'")
 	}
@@ -207,6 +213,11 @@ func (r *DirectoryRepository) Activate(name string) error {
 	if err := codex.ValidateAccountName(name); err != nil {
 		return err
 	}
+	unlock, err := r.lockOperation(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	accountPath := r.paths.AccountPath(name)
 	if _, err := os.Stat(accountPath); os.IsNotExist(err) {
 		return fmt.Errorf("account '%s' not found", name)
@@ -234,6 +245,9 @@ func (r *DirectoryRepository) Activate(name string) error {
 				return fmt.Errorf("failed to save current account data: %w", err)
 			}
 		}
+		if err := credentialManager.Refresh(context.Background(), name, false); err != nil {
+			return err
+		}
 		if err := credentialManager.Switch(name); err != nil {
 			return err
 		}
@@ -251,10 +265,13 @@ func (r *DirectoryRepository) Activate(name string) error {
 	if err := r.materializeLegacyAccountLinks(accountPath); err != nil {
 		return err
 	}
-	if current != "" && current != name && r.paths.CodexExists() {
+	if current != "" && r.paths.CodexExists() {
 		if _, err := r.saveFullAccount(current); err != nil {
 			return fmt.Errorf("failed to save current account: %w", err)
 		}
+	}
+	if err := credentials.NewManager().Refresh(context.Background(), name, false); err != nil {
+		return err
 	}
 	if err := os.RemoveAll(r.paths.Home); err != nil {
 		return fmt.Errorf("failed to clear ~/.codex: %w", err)
@@ -330,6 +347,11 @@ func loadSharingManager() (*sharing.Manager, error) {
 // EnableSharing keeps one physical Codex home and converts the active
 // credential into a live per-account slot.
 func (r *DirectoryRepository) EnableSharing(includeSettings bool) error {
+	unlock, err := r.lockOperation(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	manager := sharing.NewManager()
 	if err := manager.LoadConfig(); err != nil {
 		return err
@@ -350,6 +372,11 @@ func (r *DirectoryRepository) EnableSharing(includeSettings bool) error {
 
 // DisableSharing materializes auth.json before returning to full-home copies.
 func (r *DirectoryRepository) DisableSharing() error {
+	unlock, err := r.lockOperation(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := credentials.NewManager().Materialize(); err != nil {
 		return err
 	}
@@ -360,21 +387,24 @@ func (r *DirectoryRepository) DisableSharing() error {
 	return manager.Disable()
 }
 
-// LoginAttempt represents a safe `codex login` with the previous account
-// detached from auth.json so Codex cannot revoke its refresh token.
+// LoginAttempt runs Codex in an isolated home until the new identity is verified.
 type LoginAttempt struct {
-	repo     *DirectoryRepository
-	name     string
-	previous string
-	manager  *sharing.Manager
-	auth     *credentials.LoginAttempt
+	repo    *DirectoryRepository
+	name    string
+	manager *sharing.Manager
+	auth    *credentials.LoginAttempt
 }
 
-// BeginLogin detaches the selected credential without revoking it.
+// BeginLogin isolates browser authentication from the selected account.
 func (r *DirectoryRepository) BeginLogin(name string) (*LoginAttempt, error) {
 	if err := codex.ValidateAccountName(name); err != nil {
 		return nil, err
 	}
+	unlock, err := r.lockOperation(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	manager, err := loadSharingManager()
 	if err != nil {
 		return nil, err
@@ -387,31 +417,42 @@ func (r *DirectoryRepository) BeginLogin(name string) (*LoginAttempt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &LoginAttempt{repo: r, name: name, previous: current, manager: manager, auth: authAttempt}, nil
+	return &LoginAttempt{repo: r, name: name, manager: manager, auth: authAttempt}, nil
+}
+
+// CodexHome is empty of saved credentials, so login cannot revoke an account.
+func (a *LoginAttempt) CodexHome() string {
+	return a.auth.Home
 }
 
 // Complete adopts credentials written by Codex and selects the account.
 func (a *LoginAttempt) Complete() (*account.Account, error) {
+	unlock, err := a.repo.lockOperation(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	previous, _ := a.repo.Current()
 	if err := a.auth.Complete(a.name); err != nil {
 		return nil, err
 	}
 	acc, err := a.repo.saveSharedAccountData(a.name, a.manager)
 	if err != nil {
-		if a.previous != "" {
-			_ = credentials.NewManager().Switch(a.previous)
+		if previous != "" {
+			_ = credentials.NewManager().Switch(previous)
 		}
 		return nil, err
 	}
 	if err := a.repo.saveState(a.name); err != nil {
-		if a.previous != "" {
-			_ = credentials.NewManager().Switch(a.previous)
+		if previous != "" {
+			_ = credentials.NewManager().Switch(previous)
 		}
 		return nil, err
 	}
 	return acc, nil
 }
 
-// Abort restores the prior account after a failed or cancelled login.
+// Abort preserves incomplete login data without changing the selected account.
 func (a *LoginAttempt) Abort() (string, error) {
 	return a.auth.Abort()
 }

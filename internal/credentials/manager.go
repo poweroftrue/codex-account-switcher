@@ -2,6 +2,7 @@
 package credentials
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -55,7 +56,7 @@ func (m *Manager) EnsureLive(name string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("refusing non-file credential path %s", active)
 	}
-	return m.adoptRegular(name)
+	return m.adoptRegular(name, active)
 }
 
 // Switch atomically selects an account credential slot for new Codex
@@ -122,9 +123,8 @@ func (m *Manager) Materialize() error {
 	return os.Rename(tmpPath, active)
 }
 
-// BeginLogin detaches the current credential link without revoking its token.
-// A subsequent `codex login` therefore starts with no active credential and
-// cannot revoke the saved account.
+// BeginLogin creates an empty private Codex home. Login cannot revoke or
+// overwrite the selected account, even when another Codex process is running.
 func (m *Manager) BeginLogin(current string) (*LoginAttempt, error) {
 	if current == "" {
 		if _, err := os.Lstat(m.paths.AuthFile()); err == nil {
@@ -132,30 +132,24 @@ func (m *Manager) BeginLogin(current string) (*LoginAttempt, error) {
 		} else if !os.IsNotExist(err) {
 			return nil, err
 		}
-		return &LoginAttempt{manager: m}, nil
-	}
-	if err := m.EnsureLive(current); err != nil {
+	} else if err := m.EnsureLive(current); err != nil {
 		return nil, err
 	}
-	marker := m.paths.LoginAuthLinkFile()
-	if _, err := os.Lstat(marker); err == nil {
-		return nil, fmt.Errorf("unfinished CXA login found at %s", marker)
-	} else if !os.IsNotExist(err) {
+	if err := m.paths.EnsureDirs(); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(m.paths.AuthFile(), marker); err != nil {
+	home, err := os.MkdirTemp(m.paths.StateDir, "login-")
+	if err != nil {
 		return nil, err
 	}
-	return &LoginAttempt{manager: m, marker: marker, previous: current}, nil
+	return &LoginAttempt{manager: m, Home: home}, nil
 }
 
-// LoginAttempt restores the previous account if login fails or adopts the new
-// credential into a live account slot after login succeeds.
+// LoginAttempt keeps a browser login separate until its identity is validated.
 type LoginAttempt struct {
-	manager  *Manager
-	marker   string
-	previous string
-	done     bool
+	Home    string
+	manager *Manager
+	done    bool
 }
 
 // Complete validates and adopts the auth.json produced by codex login.
@@ -166,37 +160,29 @@ func (a *LoginAttempt) Complete(name string) error {
 	if err := a.manager.prepare(name); err != nil {
 		return err
 	}
-	credential, err := readRegularCredential(a.manager.paths.AuthFile())
+	source := filepath.Join(a.Home, "auth.json")
+	credential, err := readRegularCredential(source)
 	if err != nil {
 		return fmt.Errorf("codex login did not produce valid credentials: %w", err)
 	}
 	if err := a.manager.rejectDuplicateIdentity(name, credential.identity); err != nil {
 		return err
 	}
-	if err := a.manager.adoptRegular(name); err != nil {
+	if err := a.manager.adoptRegular(name, source); err != nil {
 		return err
 	}
-	if a.marker != "" {
-		if err := os.Remove(a.marker); err != nil && !os.IsNotExist(err) {
-			rollbackErr := os.Remove(a.manager.paths.AuthFile())
-			if rollbackErr == nil {
-				rollbackErr = os.Rename(a.marker, a.manager.paths.AuthFile())
-			}
-			a.done = true
-			return errors.Join(err, rollbackErr)
-		}
-	}
 	a.done = true
+	_ = os.RemoveAll(a.Home)
 	return nil
 }
 
-// Abort restores the selected credential and preserves any unexpected login
-// output in the state directory for manual recovery.
+// Abort preserves incomplete login credentials without touching any account
+// that was selected or refreshed while the browser login was pending.
 func (a *LoginAttempt) Abort() (string, error) {
 	if a.done {
 		return "", nil
 	}
-	active := a.manager.paths.AuthFile()
+	active := filepath.Join(a.Home, "auth.json")
 	recovery := ""
 	if info, err := os.Lstat(active); err == nil {
 		if !info.Mode().IsRegular() {
@@ -214,10 +200,8 @@ func (a *LoginAttempt) Abort() (string, error) {
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}
-	if a.marker != "" {
-		if err := os.Rename(a.marker, active); err != nil {
-			return recovery, err
-		}
+	if err := os.RemoveAll(a.Home); err != nil {
+		return recovery, err
 	}
 	a.done = true
 	return recovery, nil
@@ -273,13 +257,17 @@ func (m *Manager) ensureSelectedLink(name string) error {
 	return makePrivate(target)
 }
 
-func (m *Manager) adoptRegular(name string) error {
-	active := m.paths.AuthFile()
+func (m *Manager) adoptRegular(name, active string) error {
+	target := m.paths.AccountAuthFile(name)
+	unlock, err := lockCredential(context.Background(), target)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	activeCredential, err := readRegularCredential(active)
 	if err != nil {
 		return err
 	}
-	target := m.paths.AccountAuthFile(name)
 	if existing, existingErr := readRegularCredential(target); existingErr == nil {
 		if existing.identity != activeCredential.identity {
 			return fmt.Errorf("active credentials do not belong to saved account %q", name)
@@ -323,7 +311,7 @@ func (m *Manager) adoptRegular(name string) error {
 		}
 		return err
 	}
-	if err := replaceSymlink(active, target); err != nil {
+	if err := replaceSymlink(m.paths.AuthFile(), target); err != nil {
 		rollback()
 		return err
 	}
@@ -388,7 +376,13 @@ func (m *Manager) restoreDetachedLink() (bool, error) {
 }
 
 type credential struct {
-	identity string
+	identity     string
+	mode         string
+	data         []byte
+	accountID    string
+	accessToken  string
+	refreshToken string
+	idToken      string
 }
 
 func readRegularCredential(path string) (credential, error) {
@@ -414,7 +408,10 @@ func readCredential(path string) (credential, error) {
 		AgentIdentity       json.RawMessage `json:"agent_identity"`
 		BedrockAPIKey       json.RawMessage `json:"bedrock_api_key"`
 		Tokens              *struct {
-			AccountID string `json:"account_id"`
+			AccountID    string `json:"account_id"`
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+			IDToken      string `json:"id_token"`
 		} `json:"tokens"`
 	}
 	if err := json.Unmarshal(data, &auth); err != nil {
@@ -435,6 +432,9 @@ func readCredential(path string) (credential, error) {
 			return credential{}, errors.New("ChatGPT credentials have no account id")
 		}
 		material = auth.Tokens.AccountID
+		if claims, err := decodeTokenClaims(auth.Tokens.IDToken); err == nil && claims.Subject != "" {
+			material += "\x00" + claims.Subject
+		}
 	case "apikey":
 		material = auth.OpenAIAPIKey
 	case "personalAccessToken":
@@ -450,7 +450,14 @@ func readCredential(path string) (credential, error) {
 		return credential{}, fmt.Errorf("credentials for mode %q are empty", mode)
 	}
 	digest := sha256.Sum256([]byte(mode + "\x00" + material))
-	return credential{identity: fmt.Sprintf("%x", digest[:])}, nil
+	result := credential{identity: fmt.Sprintf("%x", digest[:]), mode: mode, data: data}
+	if auth.Tokens != nil {
+		result.accountID = auth.Tokens.AccountID
+		result.accessToken = auth.Tokens.AccessToken
+		result.refreshToken = auth.Tokens.RefreshToken
+		result.idToken = auth.Tokens.IDToken
+	}
+	return result, nil
 }
 
 func replaceSymlink(linkPath, target string) error {

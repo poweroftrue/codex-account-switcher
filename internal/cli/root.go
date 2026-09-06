@@ -8,9 +8,11 @@ import (
 	"os/exec"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/delhombre/cxa/internal/credentials"
 	"github.com/delhombre/cxa/internal/storage"
 	"github.com/delhombre/cxa/internal/ui/styles"
 	"github.com/delhombre/cxa/internal/ui/tui"
+	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 )
 
@@ -96,8 +98,12 @@ var switchCmd = &cobra.Command{
 		)
 
 		if err := repo.Activate(name); err != nil {
-			fmt.Println(styles.RenderError(err.Error()))
-			return err
+			var loginRequired *credentials.LoginRequiredError
+			if !errors.As(err, &loginRequired) || !isatty.IsTerminal(os.Stdin.Fd()) {
+				return err
+			}
+			fmt.Println(styles.RenderWarning(err.Error()))
+			return loginAccount(cmd, name)
 		}
 
 		fmt.Println(styles.RenderSuccess(fmt.Sprintf("Switched to %s", name)))
@@ -130,39 +136,65 @@ var saveCmd = &cobra.Command{
 
 var loginCmd = &cobra.Command{
 	Use:   "login <name>",
-	Short: "Sign in to an account without revoking the current account",
+	Short: "Sign in without interrupting or revoking another account",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		name := args[0]
-		attempt, err := repo.BeginLogin(name)
+		return loginAccount(cmd, args[0])
+	},
+}
+
+var refreshCmd = &cobra.Command{
+	Use:   "refresh [name]",
+	Short: "Force token renewal without switching accounts",
+	Args:  cobra.MaximumNArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		name, err := repo.Current()
 		if err != nil {
 			return err
 		}
-
-		fmt.Println(styles.MutedStyle.Render("Current credentials are safely detached; Codex will not revoke them."))
-		login := exec.Command("codex", "login")
-		login.Stdin = os.Stdin
-		login.Stdout = os.Stdout
-		login.Stderr = os.Stderr
-		if err := login.Run(); err != nil {
-			recovery, restoreErr := attempt.Abort()
-			if recovery != "" {
-				fmt.Println(styles.RenderWarning(fmt.Sprintf("Incomplete login data preserved at %s", recovery)))
-			}
-			return errors.Join(fmt.Errorf("codex login failed: %w", err), restoreErr)
+		if len(args) == 1 {
+			name = args[0]
 		}
-
-		if _, err := attempt.Complete(); err != nil {
-			recovery, restoreErr := attempt.Abort()
-			if recovery != "" {
-				fmt.Println(styles.RenderWarning(fmt.Sprintf("New credentials preserved at %s", recovery)))
-			}
-			return errors.Join(err, restoreErr)
+		if name == "" {
+			return errors.New("no account is selected; specify an account name")
 		}
-		fmt.Println(styles.RenderSuccess(fmt.Sprintf("Signed in and saved account: %s", name)))
-		fmt.Println(styles.MutedStyle.Render("Start a new Codex process to use this account."))
+		if err := repo.Refresh(cmd.Context(), name); err != nil {
+			return err
+		}
+		fmt.Println(styles.RenderSuccess(fmt.Sprintf("Renewed credentials for %s; account selection is unchanged", name)))
 		return nil
 	},
+}
+
+func loginAccount(cmd *cobra.Command, name string) error {
+	attempt, err := repo.BeginLogin(name)
+	if err != nil {
+		return err
+	}
+	fmt.Println(styles.MutedStyle.Render("Signing in with isolated credentials; saved accounts remain available."))
+	login := exec.CommandContext(cmd.Context(), "codex", "-c", `cli_auth_credentials_store="file"`, "login")
+	login.Env = append(os.Environ(), "CODEX_HOME="+attempt.CodexHome())
+	login.Dir = attempt.CodexHome()
+	login.Stdin = os.Stdin
+	login.Stdout = os.Stdout
+	login.Stderr = os.Stderr
+	if err := login.Run(); err != nil {
+		recovery, restoreErr := attempt.Abort()
+		if recovery != "" {
+			fmt.Println(styles.RenderWarning(fmt.Sprintf("Incomplete login data preserved at %s", recovery)))
+		}
+		return errors.Join(fmt.Errorf("codex login failed: %w", err), restoreErr)
+	}
+	if _, err := attempt.Complete(); err != nil {
+		recovery, restoreErr := attempt.Abort()
+		if recovery != "" {
+			fmt.Println(styles.RenderWarning(fmt.Sprintf("New credentials preserved at %s", recovery)))
+		}
+		return errors.Join(err, restoreErr)
+	}
+	fmt.Println(styles.RenderSuccess(fmt.Sprintf("Signed in and saved account: %s", name)))
+	fmt.Println(styles.MutedStyle.Render("Start a new Codex process to use this account."))
+	return nil
 }
 
 var currentCmd = &cobra.Command{
@@ -200,6 +232,7 @@ func init() {
 	rootCmd.AddCommand(switchCmd)
 	rootCmd.AddCommand(saveCmd)
 	rootCmd.AddCommand(loginCmd)
+	rootCmd.AddCommand(refreshCmd)
 	rootCmd.AddCommand(currentCmd)
 	rootCmd.AddCommand(versionCmd)
 
