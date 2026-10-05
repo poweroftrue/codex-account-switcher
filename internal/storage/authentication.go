@@ -40,7 +40,12 @@ func (r *DirectoryRepository) Refresh(ctx context.Context, name string) error {
 		return err
 	}
 	if !manager.IsEnabled() && current == name {
-		return replacePath(r.paths.AccountAuthFile(name), r.paths.AuthFile())
+		if err := replacePath(r.paths.AccountAuthFile(name), r.paths.AuthFile()); err != nil {
+			return err
+		}
+	}
+	if current == name {
+		return r.restartDaemon(ctx, name)
 	}
 	return nil
 }

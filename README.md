@@ -124,7 +124,11 @@ CXA renews ChatGPT access tokens that expire within one minute before switching 
 
 `cxa refresh [name]` forces a real refresh-token grant, including when the access token is still valid. Omitting the name checks the selected account. This does not switch accounts or create a Codex conversation. In the TUI, Enter also rechecks the current account; `l` signs in to the highlighted account.
 
-Start a new Codex process after switching because already-running processes keep their cached account. CXA cannot prevent another application from revoking credentials or make a server-revoked refresh token valid. Do not restore old credential backups after rotation.
+After a successful shared-home switch (including reselecting the current account), login, or refresh of the selected account, CXA automatically restarts an already-running Codex background server with `codex app-server daemon restart`. Codex 0.160.0 otherwise keeps the old account in that server even when a new terminal client starts. CXA does not start a stopped server, restart after a failed credential operation, or restart when refreshing an inactive account.
+
+The restart can interrupt active Codex work and disconnect attached clients. Finish active work before switching, signing in, or refreshing the selected account. Standalone `codex --no-daemon` processes still need to be reopened. Full-home switching is refused while a background server is running; enable shared-home mode with `cxa share enable` first so its socket and PID record are not deleted.
+
+If the restart fails, the new credentials and account selection remain saved. CXA reports the synchronization error rather than claiming success; retry with `cxa switch <name>` or run `codex app-server daemon restart`. CXA cannot prevent another application from revoking credentials or make a server-revoked refresh token valid. Do not restore old credential backups after rotation.
 
 ---
 

@@ -107,7 +107,7 @@ var switchCmd = &cobra.Command{
 		}
 
 		fmt.Println(styles.RenderSuccess(fmt.Sprintf("Switched to %s", name)))
-		fmt.Println(styles.MutedStyle.Render("Start a new Codex process to use this account; existing processes keep cached credentials."))
+		fmt.Println(styles.MutedStyle.Render("Any running Codex background server was restarted. Reopen standalone Codex sessions to use this account."))
 		return nil
 	},
 }
@@ -136,7 +136,7 @@ var saveCmd = &cobra.Command{
 
 var loginCmd = &cobra.Command{
 	Use:   "login <name>",
-	Short: "Sign in without interrupting or revoking another account",
+	Short: "Sign in with isolated credentials and update the Codex background server",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return loginAccount(cmd, args[0])
@@ -193,7 +193,7 @@ func loginAccount(cmd *cobra.Command, name string) error {
 		return errors.Join(err, restoreErr)
 	}
 	fmt.Println(styles.RenderSuccess(fmt.Sprintf("Signed in and saved account: %s", name)))
-	fmt.Println(styles.MutedStyle.Render("Start a new Codex process to use this account."))
+	fmt.Println(styles.MutedStyle.Render("Any running Codex background server was restarted. Reopen standalone Codex sessions to use this account."))
 	return nil
 }
 

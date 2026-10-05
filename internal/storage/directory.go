@@ -259,7 +259,14 @@ func (r *DirectoryRepository) Activate(name string) error {
 			_ = credentialManager.Switch(current)
 			return err
 		}
-		return nil
+		return r.restartDaemon(context.Background(), name)
+	}
+
+	// Full-home replacement would remove a live server's socket and PID record.
+	if running, err := r.daemonRunning(context.Background()); err != nil {
+		return err
+	} else if running {
+		return errors.New("a Codex background server is running; run cxa share enable before switching accounts")
 	}
 
 	if err := r.materializeLegacyAccountLinks(accountPath); err != nil {
@@ -449,7 +456,7 @@ func (a *LoginAttempt) Complete() (*account.Account, error) {
 		}
 		return nil, err
 	}
-	return acc, nil
+	return acc, a.repo.restartDaemon(context.Background(), a.name)
 }
 
 // Abort preserves incomplete login data without changing the selected account.

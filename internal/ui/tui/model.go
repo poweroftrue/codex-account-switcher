@@ -155,11 +155,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.message = styles.RenderWarning(msg.err.Error())
 				return m, loginAccountCmd(msg.name)
 			}
+			m.current, _ = m.repo.Current()
+			m.refreshList()
 			m.message = styles.RenderError(msg.err.Error())
 			return m, nil
 		}
 		m.current = msg.name
-		m.message = styles.RenderSuccess(fmt.Sprintf("Switched to %s. Start a new Codex process.", msg.name))
+		m.message = styles.RenderSuccess(fmt.Sprintf("Switched to %s. Any running Codex background server was restarted.", msg.name))
 		m.refreshList()
 		return m, nil
 	case tea.WindowSizeMsg:
